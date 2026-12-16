@@ -18,6 +18,8 @@
 package pipeline
 
 import (
+	"sync"
+
 	"github.com/elastic/beats/libbeat/logp"
 )
 
@@ -32,7 +34,9 @@ type retryer struct {
 	logger   *logp.Logger
 	observer outputObserver
 
-	done chan struct{}
+	done      chan struct{}
+	exited    chan struct{}
+	closeOnce sync.Once
 
 	consumer *eventConsumer
 
@@ -78,6 +82,7 @@ func newRetryer(
 		logger:   log,
 		observer: observer,
 		done:     make(chan struct{}),
+		exited:   make(chan struct{}),
 		sig:      make(chan retryerSignal, 3),
 		in:       retryQueue(make(chan batchEvent, 3)),
 		out:      out,
@@ -88,33 +93,53 @@ func newRetryer(
 }
 
 func (r *retryer) close() {
-	close(r.done)
+	r.closeOnce.Do(func() {
+		close(r.done)
+	})
 }
 
 func (r *retryer) sigOutputAdded() {
-	r.sig <- retryerSignal{tag: sigRetryerOutputAdded}
+	select {
+	case r.sig <- retryerSignal{tag: sigRetryerOutputAdded}:
+	case <-r.done:
+	}
 }
 
 func (r *retryer) sigOutputRemoved() {
-	r.sig <- retryerSignal{tag: sigRetryerOutputRemoved}
+	select {
+	case r.sig <- retryerSignal{tag: sigRetryerOutputRemoved}:
+	case <-r.done:
+	}
 }
 
 func (r *retryer) updOutput(ch workQueue) {
-	r.sig <- retryerSignal{
+	select {
+	case r.sig <- retryerSignal{
 		tag:     sigRetryerUpdateOutput,
 		channel: ch,
+	}:
+	case <-r.done:
 	}
 }
 
 func (r *retryer) retry(b *Batch) {
-	r.in <- batchEvent{tag: retryBatch, batch: b}
+	// Ensure late asynchronous callbacks after retryer close can return without
+	// blocking on the bounded channel or spuriously ACKing unconfirmed batches.
+	select {
+	case r.in <- batchEvent{tag: retryBatch, batch: b}:
+	case <-r.done:
+	}
 }
 
 func (r *retryer) cancelled(b *Batch) {
-	r.in <- batchEvent{tag: cancelledBatch, batch: b}
+	select {
+	case r.in <- batchEvent{tag: cancelledBatch, batch: b}:
+	case <-r.done:
+	}
 }
 
 func (r *retryer) loop() {
+	defer close(r.exited)
 	var (
 		out             workQueue
 		consumerBlocked bool

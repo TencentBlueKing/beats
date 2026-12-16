@@ -18,6 +18,8 @@
 package pipeline
 
 import (
+	"sync"
+
 	"github.com/elastic/beats/libbeat/common/atomic"
 	"github.com/elastic/beats/libbeat/logp"
 	"github.com/elastic/beats/libbeat/publisher/queue"
@@ -28,8 +30,10 @@ import (
 // from the retryer in case of too many events failing to be send or if retryer
 // is receiving cancelled batches from outputs to be closed on output reloading.
 type eventConsumer struct {
-	logger *logp.Logger
-	done   chan struct{}
+	logger    *logp.Logger
+	done      chan struct{}
+	exited    chan struct{}
+	closeOnce sync.Once
 
 	ctx *batchContext
 
@@ -65,6 +69,7 @@ func newEventConsumer(
 	c := &eventConsumer{
 		logger: log,
 		done:   make(chan struct{}),
+		exited: make(chan struct{}),
 		sig:    make(chan consumerSignal, 3),
 		out:    nil,
 
@@ -79,8 +84,10 @@ func newEventConsumer(
 }
 
 func (c *eventConsumer) close() {
-	c.consumer.Close()
-	close(c.done)
+	c.closeOnce.Do(func() {
+		c.consumer.Close()
+		close(c.done)
+	})
 }
 
 func (c *eventConsumer) sigWait() {
@@ -132,6 +139,7 @@ func (c *eventConsumer) updOutput(grp *outputGroup) {
 }
 
 func (c *eventConsumer) loop(consumer queue.Consumer) {
+	defer close(c.exited)
 	log := c.logger
 
 	log.Debug("start pipeline event consumer")
