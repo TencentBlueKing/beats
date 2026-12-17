@@ -83,7 +83,12 @@ func newOutputController(
 }
 
 func (c *outputController) Close() error {
-	c.consumer.sigPause()
+	// Stop all writers to workQueue and wait for their loops to exit before
+	// closing output workers and workQueue, eliminating send-on-closed-channel races.
+	c.consumer.close()
+	<-c.consumer.exited
+	c.retryer.close()
+	<-c.retryer.exited
 
 	if c.out != nil {
 		for _, out := range c.out.outputs {
@@ -91,9 +96,6 @@ func (c *outputController) Close() error {
 		}
 		close(c.out.workQueue)
 	}
-
-	c.consumer.close()
-	c.retryer.close()
 
 	return nil
 }
